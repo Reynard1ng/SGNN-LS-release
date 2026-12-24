@@ -12,7 +12,6 @@ import torch.nn.functional as F
 from torch_scatter import scatter_add
 from tqdm import tqdm
 import random
-import seaborn as sns
 import numpy as np
 import time
 import math
@@ -55,7 +54,7 @@ def RunExp(args, dataset, data, Net):
                 else:
                     pred = logits[mask].max(1)[1]
                     acc = pred.eq(data.y[mask]).sum().item() / mask.sum().item()
-                    loss = F.nll_loss(model(data)[mask], data.y[mask])
+                    loss = F.nll_loss(logits[mask], data.y[mask])
                 preds.append(pred.detach().cpu())
                 accs.append(acc)
                 losses.append(loss.detach().cpu())
@@ -89,7 +88,8 @@ def RunExp(args, dataset, data, Net):
             {'params': model.sqrt_betas,        'weight_decay': args.prop_wd, 'lr': args.prop_lr},
         ])
     
-    best_val_acc = test_acc = 0
+    best_val_acc = -float("inf")
+    test_acc = 0
     best_val_loss = float('inf')
     val_loss_history = []
     val_acc_history = []
@@ -220,7 +220,7 @@ if __name__ == '__main__':
         test_acc, best_val_acc, theta_0, time_run = RunExp(args, dataset, data, Net)
         print(theta_0)
         time_results.append(time_run)
-        results.append([test_acc, best_val_acc, theta_0])
+        results.append([test_acc, best_val_acc])
         print(f'run_{str(RP+1)} \t test_acc: {test_acc:.4f}')
 
     run_sum=0
@@ -232,11 +232,10 @@ if __name__ == '__main__':
     print("each run avg_time:",run_sum/(args.runs),"s")
     print("each epoch avg_time:",1000*run_sum/epochsss,"ms")
 
-    test_acc_mean, val_acc_mean, _ = np.mean(results, axis=0) * 100
-    test_acc_std = np.sqrt(np.var(results, axis=0)[0]) * 100
-
-    values=np.asarray(results)[:,0]
-    uncertainty=np.max(np.abs(sns.utils.ci(sns.algorithms.bootstrap(values,func=np.mean,n_boot=1000),95)-values.mean()))
+    test_acc_mean, val_acc_mean = np.mean(results, axis=0) * 100
+    values = np.asarray(results)[:, 0]
+    boot = np.random.choice(values, size=(1000, len(values)), replace=True).mean(axis=1)
+    uncertainty = np.max(np.abs(np.percentile(boot, [2.5, 97.5]) - values.mean()))
 
     #print(uncertainty*100)
     print(f'{gnn_name} on dataset {args.dataset}, in {args.runs} repeated experiment:')

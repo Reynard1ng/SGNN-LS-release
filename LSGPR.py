@@ -126,7 +126,8 @@ class LSGPR(torch.nn.Module):
             #     sparse_sizes = (self.N, self.N)
             # ).coalesce()
             # deg = sparsesum(mini_graph, dim=0)
-            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * att[i] * (self.M / num_edges)
+            # Each sampled pair contributes both orientations.
+            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * att[i] * (self.M / (2 * num_edges))
             L = torch.cat((L, le,  re))
             R = torch.cat((R, re,  le))
             V = torch.cat((V, val, val))

@@ -124,7 +124,8 @@ class LSGPRM(torch.nn.Module):
             #     sparse_sizes = (self.N, self.N)
             # ).coalesce()
             # deg = sparsesum(mini_graph, dim=0)
-            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * (self.M / num_edges)
+            # Each sampled pair contributes both orientations.
+            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * (self.M / (2 * num_edges))
             sparse = SparseTensor(
                 row = torch.cat((le, re)),
                 col = torch.cat((re, le)),

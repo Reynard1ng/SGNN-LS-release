@@ -61,10 +61,12 @@ class LSAPPNP(torch.nn.Module):
         self.lins.append(Linear(self.num_features, self.hidden))
         self.lins.append(Linear(self.hidden, self.out_classes))
         
+        if not 0 <= args.alpha <= 1:
+            raise ValueError("APPNP restart probability must lie in [0, 1].")
         tmptensor = args.alpha * ((1-args.alpha) ** torch.arange(0, args.K+1))
         tmptensor[-1] = (1-args.alpha) ** args.K
         tmptensor = tmptensor.repeat(self.nlayer, 1)
-        self.att = tmptensor
+        self.register_buffer("att", tmptensor, persistent=False)
 
         # rws settings 
         self.rws = args.rws
@@ -109,13 +111,19 @@ class LSAPPNP(torch.nn.Module):
         L = torch.zeros(0, dtype = torch.long, device = self.device)
         R = torch.zeros(0, dtype = torch.long, device = self.device)
         V = torch.zeros(0, device = self.device)
-        #A = torch.arange(0, self.N, dtype = torch.long, device = self.device)
-        num_edgess = int(self.N * math.log(1.0 * self.N) * self.ec)
-        samp_len = torch.multinomial(att, num_edgess, replacement = True)
-        #-----------------------------------
-        
+        # The zero-hop term is exact. Sample only positive hops.
+        mass = att[1:].sum()
+        if mass.item() == 0:
+            return None
+        budget = int(self.N * math.log(self.N) * self.ec)
+        if budget < 1:
+            raise ValueError("APPNP requires a positive sampling budget.")
+        # Split each sample's weight between the two orientations.
+        scale = (self.M / (2 * budget)) * mass
+        samp_len = torch.multinomial(att[1:], budget, replacement=True) + 1
+
         for i in range(1, self.K+1):
-            num_edges = (samp_len == i).sum()
+            num_edges = (samp_len == i).sum().item()
             if num_edges == 0:
                 continue
             genidx = torch.arange(0, num_edges, device = self.device)
@@ -132,7 +140,7 @@ class LSAPPNP(torch.nn.Module):
             #     sparse_sizes = (self.N, self.N)
             # ).coalesce()
             # deg = sparsesum(mini_graph, dim=0)
-            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * (self.M / num_edgess)
+            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * scale
             L = torch.cat((L, le,  re))
             R = torch.cat((R, re,  le))
             V = torch.cat((V, val, val))
@@ -153,8 +161,18 @@ class LSAPPNP(torch.nn.Module):
         x = F.dropout(x, p = self.dropout, training = self.training)
         x = self.lins[1](x)
         
-        sparse = self.spar_samp(self.att[0])
-        x = x * self.att[0][0] + self.passer(x, adj_t = sparse)
+        att = self.att[0]
+        propagated = x * att[0]
+        if self.training:
+            sparse = self.spar_samp(att)
+            if sparse is not None:
+                propagated = propagated + self.passer(x, adj_t=sparse)
+        else:
+            # Evaluate the same finite polynomial without resampling.
+            for j in range(1, self.K + 1):
+                x = self.passer(x, adj_t=self.adj)
+                propagated = propagated + x * att[j]
+        x = propagated
         
         if self.out_classes == 1:
             return x

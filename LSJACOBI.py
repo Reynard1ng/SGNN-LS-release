@@ -128,7 +128,8 @@ class LSJACOBI(torch.nn.Module):
         tmp2 = alphas[L - 1] * (coef_lm1_2 / coef_l)
         tmp3 = alphas[L - 1] * alphas[L - 2] * (coef_lm2 / coef_l)
         tmp1_2 = tmp1 * (2 / (r - l))
-        tmp2_2 = tmp1 * ((r + l) / (r - l)) + tmp2
+        # The recurrence subtracts tmp2_2 below, so the Jacobi term is positive.
+        tmp2_2 = tmp1 * ((r + l) / (r - l)) - tmp2
         tmpneg1 = prevparas[-1]
         tmpneg2 = torch.zeros_like(prevparas[-1], device = self.device)
         tmpneg2[1:] = tmpneg1[0:-1]
@@ -167,7 +168,8 @@ class LSJACOBI(torch.nn.Module):
             #     sparse_sizes = (self.N, self.N)
             # ).coalesce()
             # deg = sparsesum(mini_graph, dim=0)
-            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * (self.M / num_edges)
+            # Each sampled pair contributes both orientations.
+            val = (self.degree[le] ** -0.5) * (self.degree[re] ** -0.5) * (self.M / (2 * num_edges))
             sparse = SparseTensor(
                 row = torch.cat((le, re)),
                 col = torch.cat((re, le)),
