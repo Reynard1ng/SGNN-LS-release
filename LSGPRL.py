@@ -1,5 +1,4 @@
-import time
-from scipy.fftpack import shift
+from preprocessor_large import load_graph
 import torch
 import random
 import math
@@ -42,11 +41,7 @@ class passing(MessagePassing):
 class LSGPRL(torch.nn.Module):
     def __init__(self, dataset, args):
         super(LSGPRL, self).__init__()
-        data = dataset[0]
-        if dataset.num_classes == 2:
-            self.out_classes = 1
-        else:
-            self.out_classes = dataset.num_classes
+        self.out_classes = dataset.num_classes
         self.num_features = dataset.num_features
         self.hidden = args.hidden
         self.dropout = args.dropout
@@ -71,20 +66,7 @@ class LSGPRL(torch.nn.Module):
         self.device = torch.device('cuda:'+str(args.device) if torch.cuda.is_available() else 'cpu')
         self.host = torch.device('cpu')
 
-        #graph information
-        
-        rootname = args.root + "/ogbn_papers100M/processed/"
-        self.N = data.num_nodes
-        self.M = data.num_edges
-        self.adj        = torch.load(rootname + 'su_SparseTensor.pt')
-        self.prop_adj   = torch.load(rootname + 'su_SparseTensorNorm.pt')
-        self.degree     = torch.load(rootname + 'su_deg.pt')
-        self.deg_inv_sqrt = torch.load(rootname + 'su_deg_is.pt')
-        #self.hist_emb = torch.zeros(data.num_nodes, self.hidden)
-        
-        self.inbatch = torch.zeros(self.N, dtype=torch.bool)
-        self.cubatch = torch.arange(self.N, dtype=torch.long)
-        
+        self.adj, self.degree, self.deg_inv_sqrt = load_graph(args.root)
         self.passer = passing()
         self.reset_parameters()
         
@@ -93,15 +75,11 @@ class LSGPRL(torch.nn.Module):
             self.lins[i].reset_parameters()
     
     def move_to_device(self):
-        self.inbatch = self.inbatch.to(self.device)
-        self.cubatch = self.cubatch.to(self.device)
         self.degree = self.degree.to(self.device)
         self.deg_inv_sqrt = self.deg_inv_sqrt.to(self.device)
         self.adj = self.adj.to(self.device)
         
     def move_to_host(self):
-        self.inbatch = self.inbatch.to(self.host)
-        self.cubatch = self.cubatch.to(self.host)
         self.degree = self.degree.to(self.host)
         self.deg_inv_sqrt = self.deg_inv_sqrt.to(self.host)
         self.adj = self.adj.to(self.host)
@@ -134,17 +112,10 @@ class LSGPRL(torch.nn.Module):
     
     def forward(self, data, batch):
         x = data.x
-        # if self.training:
-        self.inbatch[batch] = True
-        self.cubatch[batch] = torch.arange(0, batch.size()[0], device = self.device)
-        # x = x[batch].to(self.device)
-        # x = self.Lin_dev_dev(0, x, self.dropout)
-        aggx = self.Lin_dev_dev(0, x[batch].to(self.device), self.dropout) * self.att[0, 0]
+        aggx = self.Lin_dev_dev(0, x[batch.cpu()].to(self.device), self.dropout) * self.att[0, 0]
         for i in range(1, self.K + 1):
             heads, ends, weight = self.spar_samp(batch, i)
-            # tmp = self.hist_emb[ends].to(self.device)
-            # tmp[self.inbatch[ends]] = x[self.cubatch[ends[self.inbatch[ends]]]]
-            tmp = self.Lin_dev_dev(0, x[ends].to(self.device), self.dropout)
+            tmp = self.Lin_dev_dev(0, x[ends.cpu()].to(self.device), self.dropout)
             propMat = SparseTensor(
                 row = heads,
                 col = torch.arange(0, ends.size()[0], device = self.device),
@@ -156,15 +127,4 @@ class LSGPRL(torch.nn.Module):
         x = self.Lin_dev_dev(1, x, self.dropout)
         x = F.relu(x)
         x = self.Lin_dev_dev(2, x, 0.0)
-        self.inbatch[batch] = False
-        # else:
-        #     x = self.Lin_hos_dev(0, x, self.dropout)
-        #     aggx = x * self.att[0, 0].to(self.host)
-        #     for j in range(1, self.K + 1):
-        #         x = self.passer(x, adj_t = self.prop_adj)
-        #         aggx += x * self.att[0, j].to(self.host)
-        #     x = F.relu(aggx)
-        #     x = self.Lin_hos_dev(1, x, self.dropout)
-        #     x = F.relu(x)
-        #     x = self.Lin_hos_dev(2, x, 0.0)
         return F.log_softmax(x, dim=1)

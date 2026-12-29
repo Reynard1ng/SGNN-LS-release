@@ -1,28 +1,13 @@
-import time
-from scipy.fftpack import shift
+from pathlib import Path
+
 import torch
-import random
-import math
 import torch.nn.functional as F
-import os.path as osp
-import numpy as np
-import torch_geometric.transforms as T
-from torch_geometric.nn.conv.gcn_conv import gcn_norm
-from torch.autograd import Variable
-from torch.nn import Parameter, Linear, ModuleList, LeakyReLU
-from torch_geometric.nn import SAGEConv, GATConv, GCNConv, GCN2Conv, ChebConv, ARMAConv, APPNP
+from torch.nn import Parameter, Linear, ModuleList
 from torch_geometric.nn.conv import MessagePassing
-from torch_geometric.utils import to_scipy_sparse_matrix,to_dense_adj,dense_to_sparse,add_remaining_self_loops
-import scipy.sparse as sp
-from ChebnetII_pro import ChebnetII_prop
-from Chebbase_pro import Chebbase_prop
-from GPR_pro import GPR_prop
-from torch_geometric.nn.inits import zeros
-from torch_scatter import scatter_add
-from torch_sparse import SparseTensor, matmul, fill_diag, sum as sparsesum, mul
-import networkx as nx
-from torch_geometric.utils.undirected import is_undirected, to_undirected
+from torch_sparse import SparseTensor, matmul
+
 from PPRGo_sup import MixedLinear, MixedDropout
+from utils import load_sparse_cache
 
 
 #only for message passing
@@ -71,20 +56,10 @@ class LSGPRL_mag(torch.nn.Module):
         self.device = torch.device('cuda:'+str(args.device) if torch.cuda.is_available() else 'cpu')
         self.host = torch.device('cpu')
 
-        #graph information
-        
-        rootname = args.root + "/MAG-scholar/processed/"
-        self.adj        = torch.load(rootname + 'mc_SparseTensor.pt')
-        self.prop_adj   = torch.load(rootname + 'mc_SparseTensorNorm.pt')
-        self.degree     = torch.load(rootname + 'mc_deg.pt')
-        self.deg_inv_sqrt = torch.load(rootname + 'mc_deg_is.pt')
-        self.N = data['num_nodes']
-        self.M = self.prop_adj.nnz()
-        #self.hist_emb = torch.zeros(data.num_nodes, self.hidden)
-        
-        self.inbatch = torch.zeros(self.N, dtype=torch.bool)
-        self.cubatch = torch.arange(self.N, dtype=torch.long)
-        
+        root = Path(args.root) / "MAG-scholar" / "processed"
+        self.adj = load_sparse_cache(root / "mc_SparseTensor.pt")
+        self.degree = torch.load(root / "mc_deg.pt", map_location="cpu").float()
+        self.deg_inv_sqrt = torch.load(root / "mc_deg_is.pt", map_location="cpu").float()
         self.passer = passing()
         self.move()
         self.reset_parameters()
@@ -97,12 +72,7 @@ class LSGPRL_mag(torch.nn.Module):
         self.passer = self.passer.to(self.device)
         self.degree = self.degree.to(self.device)
         self.deg_inv_sqrt = self.deg_inv_sqrt.to(self.device)
-        #self.edge_index = self.edge_index.to(self.device)
-        #self.weight = self.weight.to(self.device)
         self.adj = self.adj.to(self.device)
-        self.prop_adj = self.prop_adj.to(self.device)
-        self.inbatch = self.inbatch.to(self.device)
-        self.cubatch = self.cubatch.to(self.device)
 
     def spar_samp(self, batch, hop):
         dsum = self.degree[batch].sum()
@@ -120,16 +90,9 @@ class LSGPRL_mag(torch.nn.Module):
             return self.lins[id](F.dropout(x, p = dropout, training=self.training))
     
     def forward(self, x, batch):
-        # if self.training:
-        self.inbatch[batch] = True
-        self.cubatch[batch] = torch.arange(0, batch.size()[0], device = self.device)
-        # x = x[batch].to(self.device)
-        # x = self.Lin_dev_dev(0, x, self.dropout)
         aggx = self.Lin_dev_dev(0, x[batch], self.dropout) * self.att[0, 0]
         for i in range(1, self.K + 1):
             heads, ends, weight = self.spar_samp(batch, i)
-            # tmp = self.hist_emb[ends].to(self.device)
-            # tmp[self.inbatch[ends]] = x[self.cubatch[ends[self.inbatch[ends]]]]
             tmp = self.Lin_dev_dev(0, x[ends], self.dropout)
             propMat = SparseTensor(
                 row = heads,
@@ -142,18 +105,4 @@ class LSGPRL_mag(torch.nn.Module):
         x = self.Lin_dev_dev(1, x, self.dropout)
         x = F.relu(x)
         x = self.Lin_dev_dev(2, x, 0.0)
-        self.inbatch[batch] = False
-        # else:
-        #     x = self.Lin_dev_dev(0, x, self.dropout)
-        #     aggx = x * self.att[0, 0]
-        #     print('here')
-        #     while(1):
-        #         pass
-        #     for j in range(1, self.K + 1):
-        #         x = self.passer(x, adj_t = self.prop_adj)
-        #         aggx += x * self.att[0, j]
-        #     x = F.relu(aggx)
-        #     x = self.Lin_hos_dev(1, x, self.dropout)
-        #     x = F.relu(x)
-        #     x = self.Lin_hos_dev(2, x, 0.0)
         return F.log_softmax(x, dim=1)

@@ -3,6 +3,15 @@ import math
 import numpy as np
 import torch.nn.functional as F
 
+def load_sparse_cache(path):
+    if not hasattr(torch.serialization, 'safe_globals'):
+        return torch.load(path, map_location='cpu')
+    from torch_sparse import SparseTensor
+    from torch_sparse.storage import SparseStorage
+    with torch.serialization.safe_globals([SparseTensor, SparseStorage]):
+        return torch.load(path, map_location='cpu', weights_only=True)
+
+
 def index_to_mask(index, size):
     mask = torch.zeros(size, dtype=torch.bool)
     mask[index] = 1

@@ -1,173 +1,94 @@
 import argparse
-from signal import valid_signals
-from dataset_loader import DataLoader
-from utils import random_splits, random_splits_citation,fixed_splits, batch_generator, mag_split, batch_generator_idx
-from PPR_calc import topk_ppr_matrix
+from pathlib import Path
+import random
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from utils import mag_split, batch_generator_idx, load_sparse_cache
 from PPRGo_sup import PPRGo_mag, MLP_mag
 from LSGPRL_mag import LSGPRL_mag
 from LSAPPNPL_mag import LSAPPNPL_mag
-import torch
-import torch.nn.functional as F
-from torch_scatter import scatter_add
-from tqdm import tqdm
-import random
-import seaborn as sns
-import numpy as np
-import time
-import math
-from torch_geometric.utils import to_scipy_sparse_matrix, get_laplacian
-from torch_geometric.nn.conv.gcn_conv import gcn_norm
-from utils import cheby, FetchDenseAdj, FetchPolyCoefficients, DataSplit
-from torch_sparse import coalesce
-from torch_geometric.utils.undirected import is_undirected, to_undirected
-from torch import pca_lowrank, matmul
-from sklearn.metrics import roc_auc_score
-import os
 
-import torch_sparse
-import scipy.sparse as sp
+
+SPLIT_SEEDS = (983997847, 4023022221, 4019585660, 2108550661,
+               1648766618, 629014539, 3212139042, 2424918363)
+
 
 def RunExp(args, dataset, data, Net):
-
     device = torch.device('cuda:'+str(args.device) if torch.cuda.is_available() else 'cpu')
-    host = torch.device('cpu')
+    if args.net == 'PPRGo_mag':
+        model = Net(args, data['num_nodes'], data['attr'].size(1), 8, args.hidden,
+                    args.nlayer, args.dropout, data['topk_idx'])
+    else:
+        model = Net(data, args)
+    model = model.to(device)
+    x = data['attr'].to(device)
+    y = data['y'].to(device)
+    train_idx = data['train_idx'].to(device)
 
-    def train(model, optimizer, data, dprate):
-        
-        if args.net in ['GCN_RW_mini_G', 'GraphSAGE_RW_mini_G', 'GCNII_RW_mini_G']:
-            batchStack = batch_generator(args.tsplit, data.train_mask, data.num_nodes, args.batch)
-            for i in batchStack:
-                model.train()
-                optimizer.zero_grad()
-                out = model(data, i.to(device))[data.train_mask[i]]
-                loss = F.nll_loss(out, data.y[i][data.train_mask[i]])
-                print(loss, flush=True)
-                loss.backward()
-                optimizer.step()
-                del out
-                torch.cuda.empty_cache()
-        elif args.net in []:
-            None
-        else:
-            model.train()
-            optimizer.zero_grad()
-            out = model(data['attr'], data['train_idx'])
-            loss = F.nll_loss(out, data['y'][data['train_idx']])
-            print(loss, flush=True)
-            loss.backward()
-            optimizer.step()
-            del out
-            torch.cuda.empty_cache()
-
-    def valid(model, data):
-        with torch.no_grad():
-            model.eval()
-            batchStack = batch_generator_idx(data['valid_idx'], args.batchsize)
-            sum_test, loss_test = 0, 0
-            for i in batchStack:
-                out = model(data['attr'], i.to(device))
-                loss = F.nll_loss(out, data['y'][i].long())
-                sum_test += out.max(1)[1].eq(data['y'][i].long()).sum().item()
-                loss_test += loss.item() * i.size()[0]
-                torch.cuda.empty_cache()
-            print("valid acc / valid loss:", sum_test / data['valid_idx'].size()[0], loss_test / data['valid_idx'].size()[0], flush=True)
-            return sum_test / data['valid_idx'].size()[0], loss_test / data['valid_idx'].size()[0]
-    
-    def test(model, data):
-        with torch.no_grad():
-            model.eval()
-            batchStack = batch_generator_idx(data['test_idx'], args.batchsize)
-            sum_test, loss_test = 0, 0
-            for i in batchStack:
-                out = model(data['attr'], i.to(device))
-                loss = F.nll_loss(out, data['y'][i].long())
-                sum_test += out.max(1)[1].eq(data['y'][i].long()).sum().item()
-                loss_test += loss.item() * i.size()[0]
-                torch.cuda.empty_cache()
-            print("test acc / test loss:", sum_test / data['test_idx'].size()[0], loss_test / data['test_idx'].size()[0], flush=True)
-            return sum_test / data['test_idx'].size()[0], loss_test / data['test_idx'].size()[0]
-            
-    
-    if args.net in ['LSGPRL_mag', 'LSAPPNPL_mag', 'MLP_mag']:
-        tmp_net = Net(data, args)
-    elif args.net in ['PPRGo_mag']:
-        tmp_net = Net(args, data['num_nodes'], data['attr'].size(1), 8, args.hidden, args.nlayer, args.dropout, data['topk_idx'])
-    print('MODEL CONSTRUCTED.')
-    
-    model = tmp_net.to(device)
-    
-    data['attr']        = data['attr'].to(device)
-    data['train_idx']   = data['train_idx'].to(device)
-    data['valid_idx']   = data['valid_idx'].to(device)
-    data['test_idx']   = data['test_idx'].to(device)
-    data['y']           = data['y'].to(device)
-        
-    if args.net in ['LSGPRL_mag']:
+    if args.net == 'LSGPRL_mag':
         optimizer = torch.optim.Adam([
             {'params': model.lins.parameters(), 'weight_decay': args.weight_decay, 'lr': args.lr},
-            {'params': model.att,               'weight_decay': args.prop_wd, 'lr': args.prop_lr}
-        ])
-    elif args.net in ['LSAPPNPL_mag']:
-        optimizer = torch.optim.Adam([
-            {'params': model.lins.parameters(), 'weight_decay': args.weight_decay, 'lr': args.lr}
+            {'params': [model.att], 'weight_decay': args.prop_wd, 'lr': args.prop_lr}
         ])
     else:
-        optimizer = torch.optim.Adam(model.parameters(),lr=args.lr,weight_decay=args.weight_decay)
-    
-    best_val_acc = test_acc = 0
-    best_val_loss = float('inf')
-    val_loss_history = []
-    val_acc_history = []
+        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    time_run=[]
+    @torch.no_grad()
+    def evaluate(indices):
+        model.eval()
+        correct, total_loss = 0, 0.0
+        for batch in batch_generator_idx(indices, args.batchsize):
+            batch = batch.to(device)
+            out = model(x, batch)
+            correct += out.argmax(1).eq(y[batch]).sum().item()
+            total_loss += F.nll_loss(out, y[batch], reduction="sum").item()
+        if not np.isfinite(total_loss):
+            raise FloatingPointError("Nonfinite MAG evaluation loss")
+        return correct / len(indices), total_loss / len(indices)
+
+    best_val_acc, best_val_loss = -1.0, float('inf')
+    time_run = []
     for epoch in range(args.epochs):
-        t_st=time.time()
-        
-        train(model, optimizer, data, args.dprate)
-        time_epoch=time.time()-t_st  # each epoch train times
-        time_run.append(time_epoch)
-            
-        # if epoch % 10 == 0:
-        #     print(epoch, 'epochs trained. Current Status: test acc')
-        #     test(model, data)
-        
-        val_acc, val_loss = valid(model, data)
-        
-        if (val_acc > best_val_acc) or (val_acc == best_val_acc and val_loss < best_val_loss):
-            best_val_acc = val_acc
-            best_val_loss = val_loss
-            if epoch >= 20:
-                test_acc, test_loss = test(model, data)
-        
-        # if val_acc > best_val_acc :
-        #     best_val_acc = val_acc
-        #     test_acc = tmp_test_acc
+        started = time.perf_counter()
+        model.train()
+        optimizer.zero_grad()
+        out = model(x, train_idx)
+        loss = F.nll_loss(out, y[train_idx])
+        if not torch.isfinite(loss).item():
+            raise FloatingPointError(f"Nonfinite MAG training loss at epoch {epoch + 1}")
+        loss.backward()
+        optimizer.step()
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+        time_run.append(time.perf_counter() - started)
+        del out, loss
 
-        # if epoch >= 0:
-        #     val_loss_history.append(val_loss)
-        #     val_acc_history.append(val_acc)
-        #     if args.early_stopping > 0 and epoch > args.early_stopping:
-        #         tmp = torch.tensor(
-        #             val_loss_history[-(args.early_stopping + 1):-1])
-        #         if val_loss > tmp.mean().item():
-        #             break
-        
-        
-    t = 0
-    for i in time_run:
-        t += i
-    print("epoch time:", t / args.epochs)
-    return 0, 0, 0, 0
+        val_acc, val_loss = evaluate(data['valid_idx'])
+        if val_acc > best_val_acc or (val_acc == best_val_acc and val_loss < best_val_loss):
+            best_val_acc, best_val_loss = val_acc, val_loss
+            best_epoch = epoch + 1
+            theta = model.att.detach().cpu().clone() if hasattr(model, "att") else None
+            with torch.random.fork_rng(devices=[device.index] if device.type == "cuda" else []):
+                test_acc, _ = evaluate(data['test_idx'])
+        print(f'epoch={epoch + 1} val_acc={val_acc:.4f} val_loss={val_loss:.4f}', flush=True)
+
+    print(f'best_epoch={best_epoch} train_seconds_per_epoch={np.mean(time_run):.4f}')
+    return test_acc, best_val_acc, theta, time_run
+
 
 if __name__ == '__main__':
-    
+
     parser = argparse.ArgumentParser()
-    parser.add_argument('--seed', type=int, default=42, help='seeds for random splits.')
+    parser.add_argument('--seed', type=int, default=42, help='first training seed.')
     parser.add_argument('--epochs', type=int, default=300, help='max epochs.')
-    parser.add_argument('--lr', type=float, default=0.01, help='learning rate.')    
-    parser.add_argument('--prop_lr', type=float, default=0.01, help='learning rate.')    
-    parser.add_argument('--weight_decay', type=float, default=0.0005, help='weight decay.')  
-    parser.add_argument('--prop_wd', type=float, default=0.0005, help='weight decay.')  
+    parser.add_argument('--lr', type=float, default=0.01, help='learning rate.')
+    parser.add_argument('--prop_lr', type=float, default=0.01, help='learning rate.')
+    parser.add_argument('--weight_decay', type=float, default=0.0005, help='weight decay.')
+    parser.add_argument('--prop_wd', type=float, default=0.0005, help='weight decay.')
     parser.add_argument('--early_stopping', type=int, default=200, help='early stopping.')
     parser.add_argument('--hidden', type=int, default=128, help='hidden units.')
     parser.add_argument('--dropout', type=float, default=0.5, help='dropout for neural networks.')
@@ -180,93 +101,65 @@ if __name__ == '__main__':
 
     parser.add_argument('--device', type=int, default=0, help='GPU device.')
     parser.add_argument('--runs', type=int, default=1, help='number of runs.')
-    parser.add_argument('--net', type=str, choices=['PPRGo_mag', 'LSGPRL_mag', 'LSAPPNPL_mag', 'MLP_mag'], default='LSGCN')
+    parser.add_argument('--net', type=str, choices=['PPRGo_mag', 'LSGPRL_mag', 'LSAPPNPL_mag', 'MLP_mag'], default='LSGPRL_mag')
     parser.add_argument('--eps', type=float, default=0.0001, help='eps for PPRGo')
     parser.add_argument('--topk', type=int, default=32, help='topk for PPRGo')
 
     parser.add_argument('--train_nodes', type=int, default=105415)
     parser.add_argument('--batchsize', type=int, default=150000)
     parser.add_argument('--rws', type=int, default=20)
-    parser.add_argument('--root', type=str, default='', help='root dir of data')
+    parser.add_argument('--root', type=str, default='./data', help='root dir of data')
     parser.add_argument('--tsplit', type=bool, default=False, help='training set splitted only')
-    #parser.add_argument('--osplit', type=bool, default=False, help='maintain original splits')
-    #parser.add_argument('--full', type=bool, default=False, help='full-supervise')
-    parser.add_argument('--K', type=int, default=2, help='The constant for ChebBase.')
+    parser.add_argument('--K', type=int, default=2, help='propagation steps.')
     parser.add_argument('--q', type=int, default=0, help='The constant for ChebBase.')
-    #parser.add_argument('--semi_rnd', type=bool, default=False, help='semi random splits')
     parser.add_argument('--ec', type=float, default=1.0, help='Constant of Edge Generating')
-    
+
     args = parser.parse_args()
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.cuda.manual_seed(args.seed)
+    if not 1 <= args.runs <= len(SPLIT_SEEDS):
+        parser.error(f'--runs must be between 1 and {len(SPLIT_SEEDS)}')
+    if min(args.epochs, args.train_nodes, args.batchsize, args.rws) <= 0:
+        parser.error('epochs, train_nodes, batchsize and rws must be positive')
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.device)
 
-    #10 fixed seeds for random splits
-    # SEEDS=[1941488137,4198936517,983997847,4023022221,4019585660,2108550661,1648766618,629014539,3212139042,2424918363]
-    SEEDS=[983997847,4023022221,4019585660,2108550661,1648766618,629014539,3212139042,2424918363]
+    Net = {'LSGPRL_mag': LSGPRL_mag, 'LSAPPNPL_mag': LSAPPNPL_mag,
+           'MLP_mag': MLP_mag, 'PPRGo_mag': PPRGo_mag}[args.net]
+    root = Path(args.root) / 'MAG-scholar'
+    cache = root / 'processed'
+    data = {'attr': load_sparse_cache(cache / 'mc_attr.pt'),
+            'y': torch.load(cache / 'mc_y.pt', map_location='cpu').long().flatten()}
+    n = data['num_nodes'] = data['attr'].size(0)
+    if data['y'].numel() != n or 2 * args.train_nodes >= n:
+        parser.error('check feature and label counts and --train_nodes')
 
-    print(args)
-    print("---------------------------------------------")
+    if args.net == 'PPRGo_mag':
+        from PPR_calc import topk_ppr_matrix
+        from preprocessor_mag import read_csr
+        from torch_sparse import SparseTensor
 
-    gnn_name = args.net
-    if gnn_name == 'MLP_mag':
-        Net = MLP_mag
-    elif gnn_name == 'PPRGo_mag':
-        Net = PPRGo_mag
-    elif gnn_name == 'LSGPRL_mag':
-        Net = LSGPRL_mag
-    elif gnn_name == 'LSAPPNPL_mag':
-        Net = LSAPPNPL_mag
-    
+        with np.load(root / 'mag_coarse.npz') as archive:
+            adj = read_csr(archive, 'adj')
+        started = time.perf_counter()
+        topk = topk_ppr_matrix(adj, args.alpha, args.eps, np.arange(n), args.topk, normalization='sym')
+        data['topk_idx'] = SparseTensor.from_scipy(topk)
+        print("Precomputation time:", time.perf_counter() - started)
+        del adj, topk
+
     results = []
-    time_results=[]
-    
-    for RP in range(args.runs):
-        print("RP", RP, "Launched...")
-        args.seed=SEEDS[RP]
-        data = dict()
-        rootname = args.root + '/MAG-scholar/'
-        
-        data['attr'] = torch.load(rootname + 'processed/mc_attr.pt')
-        data['num_nodes'] = data['attr'].size(0)
-        data['y'] = torch.load(rootname + 'processed/mc_y.pt')            
-        data['train_idx'], data['valid_idx'], data['test_idx'] = mag_split(args.seed, data['num_nodes'], args.train_nodes, n_val = args.train_nodes)
-        data['train_idx'] = torch.tensor(data['train_idx'])
-        data['valid_idx'] = torch.tensor(data['valid_idx'])
-        data['test_idx']  = torch.tensor(data['test_idx'])
-        
-        # data.topk_train = topk_ppr_matrix(adj_matrix, args.alpha, args.eps, data.train_idx, args.topk, normalization='sym')
-        # data.topk_val   = topk_ppr_matrix(adj_matrix, args.alpha, args.eps, data.val_idx,   args.topk, normalization='sym')
-        # data.topk_test  = topk_ppr_matrix(adj_matrix, args.alpha, args.eps, data.test_idx,  args.topk, normalization='sym')
-        
-        if gnn_name in ['PPRGo_mag']:
-            dataset = np.load(rootname + 'mag_coarse.npz')
-            dataset = dict(dataset)
-            adj_matrix = sp.csr_matrix((dataset['adj_matrix.data'], dataset['adj_matrix.indices'], dataset['adj_matrix.indptr']), shape=dataset['adj_matrix.shape'])
-            idx = torch.arange(data['num_nodes']).numpy()
-            starttime=time.time()
-            data['topk_idx'] = topk_ppr_matrix(adj_matrix, args.alpha, args.eps, idx, args.topk, normalization='sym')
-            data['topk_idx'] = torch_sparse.SparseTensor.from_scipy(data['topk_idx'])
-            print("Precomputation time:", time.time()-starttime)
-            print('PPR MATRIX CALCULATED.')
-            
-        
-        test_acc, best_val_acc, theta_0, time_run = RunExp(args, None, data, Net)
-        print(f'run_{str(RP+1)} \t test_acc: {test_acc:.4f}')
+    time_results = []
+    for run, split_seed in enumerate(SPLIT_SEEDS[:args.runs]):
+        indices = mag_split(split_seed, n, args.train_nodes, n_val=args.train_nodes)
+        for key, ids in zip(('train_idx', 'valid_idx', 'test_idx'), indices):
+            data[key] = torch.from_numpy(ids).long()
+        seed = args.seed + run
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        test_acc, val_acc, theta_0, time_run = RunExp(args, None, data, Net)
+        print(f'run={run + 1} seed={seed} split_seed={split_seed} val_acc={val_acc:.6f} test_acc={test_acc:.6f}')
+        results.append(test_acc * 100)
+        time_results.extend(time_run)
 
-    max_memory_allocated = torch.cuda.max_memory_allocated()
-    print("max memory allocated: ", max_memory_allocated / 1024**3, "GB")
-
-    # test_acc_mean, val_acc_mean, _ = np.mean(results, axis=0) * 100
-    # test_acc_std = np.sqrt(np.var(results, axis=0)[0]) * 100
-
-    # values=np.asarray(results)[:,0]
-    # uncertainty=np.max(np.abs(sns.utils.ci(sns.algorithms.bootstrap(values,func=np.mean,n_boot=1000),95)-values.mean()))
-
-    
-
-    # #print(uncertainty*100)
-    # print(f'{gnn_name} on dataset {args.dataset}, in {args.runs} repeated experiment:')
-    # print(f'test acc mean = {test_acc_mean:.4f} ± {uncertainty*100:.4f}  \t val acc mean = {val_acc_mean:.4f}')
-    
+    std = np.std(results, ddof=1) if args.runs > 1 else 0.0
+    print(f'{args.net} runs={args.runs} test_acc_mean={np.mean(results):.4f}% '
+          f'test_acc_std={std:.4f}% train_seconds_per_epoch={np.mean(time_results):.4f}')
